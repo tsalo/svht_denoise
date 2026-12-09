@@ -95,8 +95,12 @@ static int write_pair(const char *prefix, const float *data, int nt, double vox)
 
 // Slice thickness relative to the in-plane spacing; only "mag-aniso" changes it.
 static double vox_z_scale = 1.0;
-// Repetition time and x origin; only the "me-tr" and "me-shift" echoes change them.
+// Repetition time and x origin; only the "me-tr", "me-sec", "me-msec" and
+// "me-shift" echoes change them.
 static double vox_tr = 1.0, origin_x = 0.0;
+// NIfTI time-units code OR-ed into xyzt_units; 0 leaves the TR unitless.  Only
+// "me-sec" (8, seconds) and "me-msec" (16, milliseconds) set it.
+static int time_units_out = 0;
 
 static int write_nii_dim(const char *path, const float *data, int nx, int ny, int nz, int nt, double vox) {
 	nhdr1 h;
@@ -115,7 +119,7 @@ static int write_nii_dim(const char *path, const float *data, int nx, int ny, in
 	h.pixdim[4] = (float)vox_tr;
 	h.vox_offset = 352.0f;
 	h.scl_slope = 0.0f;         // "no scaling" per the standard
-	h.xyzt_units = 2;           // NIFTI_UNITS_MM
+	h.xyzt_units = (char)(2 | time_units_out);   // NIFTI_UNITS_MM, plus any time units
 	h.sform_code = 1;
 	h.srow_x[0] = (float)vox; h.srow_y[1] = (float)vox; h.srow_z[2] = (float)(vox * vox_z_scale);
 	h.srow_x[3] = (float)origin_x;
@@ -315,6 +319,29 @@ int main(int argc, char **argv) {
 		return (want != 0.0 && fabs(rms - want) / fabs(want) <= reltol) ? 0 : 1;
 	}
 
+	// Scale equivariance: exit 0 if a == k * b everywhere, to <reltol> of the
+	// largest |k * b|.  A MAXIMUM, not an L2: the failure this exists for is one
+	// voxel left in normalized units, which a whole-image norm dilutes away.
+	// Prints the worst relative difference.
+	if (argc == 6 && !strcmp(argv[1], "cmpscaled")) {
+		int na = 0, nb = 0;
+		float *a = read_nii(argv[2], &na), *b = read_nii(argv[3], &nb);
+		if (!a || !b) { free(a); free(b); return 2; }
+		if (na != nb) { fprintf(stderr, "different sizes: %d vs %d\n", na, nb); free(a); free(b); return 2; }
+		const double k = atof(argv[4]);
+		double worst = 0.0, top = 0.0;
+		for (int i = 0; i < na; i++) {
+			const double want = k * (double)b[i];
+			const double d = fabs((double)a[i] - want);
+			if (!(d <= worst)) worst = d;   // NaN-safe: a NaN difference wins
+			if (fabs(want) > top) top = fabs(want);
+		}
+		free(a); free(b);
+		const double rel = worst / (top > 0.0 ? top : 1.0);
+		printf("%.6g\n", rel);
+		return (rel <= atof(argv[5])) ? 0 : 1;
+	}
+
 	// Exit 0 if the file holds a negative value.  A TRUNCATED output is not a
 	// small numeric drift, so RMS alone is a weak witness for it; this asks the
 	// question directly.  It cannot distinguish truncation from rectification --
@@ -392,7 +419,8 @@ int main(int argc, char **argv) {
 		                "       dn_testgen neg  <file.nii>\n"
 		                "       dn_testgen nan  <file.nii> <count>\n"
 		                "       dn_testgen volrms <file.nii> <vol> <expected> <reltol>\n"
-		                "       dn_testgen cmpnan <a.nii> <b.nii> <map.nii> <reltol>\n");
+		                "       dn_testgen cmpnan <a.nii> <b.nii> <map.nii> <reltol>\n"
+		                "       dn_testgen cmpscaled <a.nii> <b.nii> <k> <reltol>\n");
 		return 2;
 	}
 
@@ -663,6 +691,12 @@ int main(int argc, char **argv) {
 		//   me-<k>          echo k (1-3), noisy     me-clean-<k>  its truth
 		//   me-shift-<k>    echo k on a grid 1 mm off in x
 		//   me-tr-<k>       echo k with a TR of 2 instead of 1
+		//   me-sec-<k>      echo k with its TR of 1 stated in seconds
+		//   me-msec-<k>     echo k with the same TR stated as 1000 milliseconds
+		//   me-msec2-<k>    echo k with a TR of 2000 milliseconds
+		//   me-x8-<k>       echo k with every value multiplied by 8 (exactly)
+		//   me-hole-<k>     echo k with voxel (8,8,2) zero in every volume
+		//   me-hole8-<k>    both of the above
 		//   me-short-<k>    echo k with 11 volumes
 		//   me-neg-<k>      echo k with one negative sample
 		//   me-cmag-<k>, me-cphase-<k>  echo k as COMPLEX data: the same signal under a
@@ -673,7 +707,8 @@ int main(int argc, char **argv) {
 		//                   reconstructed with echo-specific parallel imaging can have
 		//   me-mask         a 3D mask, a slab in the middle with a hole
 		const int enx = 16, eny = 16, enz = 5, en3 = enx * eny * enz;
-		int ent = 12, echo = 0, clean = 0, neg = 0, cplx = 0, hetero = 0;
+		int ent = 12, echo = 0, clean = 0, neg = 0, cplx = 0, hetero = 0, hole = 0;
+		float gain = 1.0f;
 		const char *num = kind + 3;
 		if (!strcmp(num, "mask")) {
 			float *b = (float *)malloc((size_t)en3 * sizeof(float));
@@ -692,6 +727,12 @@ int main(int argc, char **argv) {
 		if (!strncmp(num, "clean-", 6)) { clean = 1; num += 6; }
 		else if (!strncmp(num, "shift-", 6)) { origin_x = 1.0; num += 6; }
 		else if (!strncmp(num, "tr-", 3)) { vox_tr = 2.0; num += 3; }
+		else if (!strncmp(num, "sec-", 4)) { time_units_out = 8; num += 4; }
+		else if (!strncmp(num, "msec-", 5)) { time_units_out = 16; vox_tr = 1000.0; num += 5; }
+		else if (!strncmp(num, "msec2-", 6)) { time_units_out = 16; vox_tr = 2000.0; num += 6; }
+		else if (!strncmp(num, "x8-", 3)) { gain = 8.0f; num += 3; }
+		else if (!strncmp(num, "hole-", 5)) { hole = 1; num += 5; }
+		else if (!strncmp(num, "hole8-", 6)) { hole = 1; gain = 8.0f; num += 6; }
 		else if (!strncmp(num, "short-", 6)) { ent = 11; num += 6; }
 		else if (!strncmp(num, "neg-", 4)) { neg = 1; num += 4; }
 		else if (!strncmp(num, "cmag-", 5)) { cplx = 1; num += 5; }
@@ -726,6 +767,14 @@ int main(int argc, char **argv) {
 				b[(size_t)t2 * en3 + v] = (float)(clean ? s : fabs(s + sd * g));
 			}
 		if (neg) b[17] = -1.0f;
+
+		// The gain is applied to the stored floats, so a power of two scales them
+		// exactly and a scale-equivariant pipeline must reproduce it to the bit.
+		for (size_t i = 0; i < (size_t)en3 * ent; i++) b[i] *= gain;
+
+		if (hole)
+			for (int t2 = 0; t2 < ent; t2++) b[(size_t)t2 * en3 + 2 * enx * eny + 8 * enx + 8] = 0.0f;
+
 		rc = as_pair ? write_pair_dim(argv[3], b, enx, eny, enz, ent, vox)
 		             : write_nii_dim(argv[3], b, enx, eny, enz, ent, vox);
 		free(b);

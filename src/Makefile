@@ -309,8 +309,11 @@ $(TESTGEN): dn_testgen.c $(FLAGSTAMP)
 TENSORTEST = dn_tensortest
 TENSORTEST_OBJS = dn.o dn_coef.o dn_eig.o dn_lambda_star.o dn_tensor.o
 
-$(TENSORTEST): dn_tensortest.o $(TENSORTEST_OBJS)
-	$(CC) $(ALL_CFLAGS) -o $@ dn_tensortest.o $(TENSORTEST_OBJS) $(LDLIBS)
+# $(ZNG_LIB) because $(LDLIBS) names that archive: without it as a prerequisite,
+# `make -j test` from clean could link this before zlib-ng had been built, and
+# fail.  Filtered out of $^ for the reason given at $(BIN) below.
+$(TENSORTEST): dn_tensortest.o $(TENSORTEST_OBJS) $(ZNG_LIB)
+	$(CC) $(ALL_CFLAGS) -o $@ $(filter %.o,$^) $(LDLIBS)
 
 test: $(BIN) $(TESTGEN) $(TENSORTEST)
 	@./$(TENSORTEST)

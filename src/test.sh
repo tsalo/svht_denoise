@@ -787,7 +787,8 @@ echo "tensor mode"
 # package by tools/tensor_parity.py, which needs Python.  These pin what can
 # be pinned without it: the noise map against the fixtures' true SD of 20, the
 # window geometry, the refusals, determinism and numerical anchors.
-for k in me-1 me-2 me-3 me-clean-1 me-clean-2 me-clean-3 me-shift-2 me-tr-2 me-short-2 me-neg-2 me-mask; do
+for k in me-1 me-2 me-3 me-clean-1 me-clean-2 me-clean-3 me-shift-2 me-tr-2 me-short-2 me-neg-2 me-mask \
+	me-sec-1 me-msec-2 me-msec2-2 me-x8-1 me-x8-3 me-hole-2 me-hole8-2; do
 	"$GEN" mk "$k" "$WORK/$k.nii" || { echo "fixture $k failed"; exit 1; }
 done
 E1=$WORK/me-1.nii; E2=$WORK/me-2.nii; E3=$WORK/me-3.nii
@@ -936,6 +937,30 @@ check "tensor: -aggregator_fwhm is matrix mode's" 1 "$BIN" "$E1" "$WORK/x.nii" -
 check "matrix: two -phase images" 1 "$BIN" "$E1" "$WORK/x.nii" -quiet -phase "$E2" -phase "$E3"
 check "tensor: echo on another grid"   1 "$BIN" "$E1" "$WORK/x.nii" -quiet $TEN -echo "$WORK/me-shift-2.nii"
 check "tensor: echo with another TR"   1 "$BIN" "$E1" "$WORK/x.nii" -quiet $TEN -echo "$WORK/me-tr-2.nii"
+# The same TR in different time units is the same TR; it was once refused.
+check "tensor: a TR of 1 s and of 1000 ms" 0 "$BIN" "$WORK/me-sec-1.nii" "$WORK/x.nii" -quiet $TEN \
+	-echo "$WORK/me-msec-2.nii"
+check "tensor: a TR of 1 s and of 2000 ms" 1 "$BIN" "$WORK/me-sec-1.nii" "$WORK/x.nii" -quiet $TEN \
+	-echo "$WORK/me-msec2-2.nii"
+# A voxel zero in every volume of one echo is background in that echo and
+# comes back zero, as in matrix mode.  The space mode mixes neighbors into it,
+# and under -preserve_noise_bias that value was once written in no echo's
+# units: a constant that did not scale with the input.  The whole pipeline is
+# scale-equivariant, so 8x the input (exact in float) must give 8x the output.
+check "tensor: a zero voxel in one echo" 0 "$BIN" "$E1" "$WORK/th1.nii" -quiet $TEN \
+	-echo "$WORK/me-hole-2.nii" -echo "$E3" -preserve_noise_bias
+check "tensor: ... the same echoes times 8" 0 "$BIN" "$WORK/me-x8-1.nii" "$WORK/th8.nii" -quiet $TEN \
+	-echo "$WORK/me-hole8-2.nii" -echo "$WORK/me-x8-3.nii" -preserve_noise_bias
+check "tensor: -preserve_noise_bias output scales with the input" 0 \
+	"$GEN" cmpscaled "$WORK/th8_echo-2.nii" "$WORK/th1_echo-2.nii" 8 1e-6
+check "tensor: ... and the zero voxel stays zero (nozero finds it)" 1 "$GEN" nozero "$WORK/th1_echo-2.nii"
+# A gzipped .hdr/.img pair keeps its type per echo.  ".hdr.gz" was once not
+# recognized as an extension, so it became part of the stem and nifti wrote
+# "x.hdr.gz_echo-1.nii" without a word.
+check "tensor: a .hdr.gz output" 0 "$BIN" "$E1" "$WORK/tgz.hdr.gz" -quiet $TEN -echo "$E2"
+if [ -f "$WORK/tgz_echo-1.hdr.gz" ] && [ -f "$WORK/tgz_echo-2.img.gz" ] && [ ! -e "$WORK/tgz.hdr.gz_echo-1.nii" ]
+then ok "tensor: ... is written as tgz_echo-<k>.hdr.gz/.img.gz"
+else bad "tensor: ... per-echo names lost the .hdr.gz type"; ls "$WORK" | grep tgz | sed 's/^/       /'; fi
 check "tensor: echo with fewer volumes" 1 "$BIN" "$E1" "$WORK/x.nii" -quiet $TEN -echo "$WORK/me-short-2.nii"
 check "tensor: negative values"        1 "$BIN" "$E1" "$WORK/x.nii" -quiet $TEN -echo "$WORK/me-neg-2.nii"
 # Complex input: each echo rotated with its own phase.  The phase is smooth, so

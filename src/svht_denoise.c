@@ -597,10 +597,13 @@ static int parse_list(const char *s, int *v, int maxn) {
 }
 
 // Echo k's output, "<stem>_echo-<k><ext>", where ext is whichever of .nii.gz,
-// .nii, .hdr or .img the output name ends in (any case), or nothing -- nifti
-// then appends what the input's type implies, as for any extensionless output.
+// .nii, .hdr.gz, .img.gz, .hdr or .img the output name ends in (any case), or
+// nothing -- nifti then appends what the input's type implies, as for any
+// extensionless output.  An extension missing from this list is not an error
+// but part of the stem, so "pair.hdr.gz" once became "pair.hdr.gz_echo-1",
+// which nifti completed silently to "pair.hdr.gz_echo-1.nii".
 static char *echo_name(const char *out, int k) {
-	static const char *const exts[] = {".nii.gz", ".nii", ".hdr", ".img", NULL};
+	static const char *const exts[] = {".nii.gz", ".nii", ".hdr.gz", ".img.gz", ".hdr", ".img", NULL};
 	const size_t len = strlen(out);
 	size_t stem = len;
 	for (int i = 0; exts[i]; i++) {
@@ -618,6 +621,19 @@ static char *echo_name(const char *out, int k) {
 	char *name = (char *)dn_malloc(sz, 1);
 	if (name) snprintf(name, sz, "%.*s_echo-%d%s", (int)stem, out, k, out + stem);
 	return name;
+}
+
+// Seconds per unit of a NIfTI time-units code, or 0 for a code that is not a
+// time (unknown, Hz, ppm, rad/s).  Lets the echoes' TRs be compared across
+// headers that state the same TR as 1 s and as 1000 ms; codes that cannot be
+// converted must still match exactly.
+static double tr_seconds(int units) {
+	switch (units) {
+	case NIFTI_UNITS_SEC: return 1.0;
+	case NIFTI_UNITS_MSEC: return 1e-3;
+	case NIFTI_UNITS_USEC: return 1e-6;
+	default: return 0.0;
+	}
 }
 
 static int cmp_float_asc(const void *pa, const void *pb) {
@@ -754,6 +770,14 @@ static int tensor_normalize(dn_image *img, int ne, const dn_vst *vt, int pooled,
 // which is f's exact inverse, and keeps its input value to float rounding.
 // keep_bias (-preserve_noise_bias) sends covered voxels through the algebraic
 // inverse too, keeping the noise floor, as it does in matrix mode.
+//
+// Under the VST, a voxel zero in every volume of THIS echo (not live) is
+// background and was never stabilized, and it comes back zero.  Matrix mode gets
+// that by construction, since it projects each voxel's own series and a zero
+// series projects to zero; here the space mode mixes neighbors, so the
+// denoised value is not zero, and it is in no echo's units.  Left as it was, it
+// came out as a constant that did not scale with the input under
+// -preserve_noise_bias, and the unbiased inverse zeroed it only by flooring.
 static void tensor_restore(float *out, size_t nv, int nt, const float *sigma, const uint8_t *live,
                            const dn_vst *vt, const float *cover, int keep_bias) {
 	for (size_t v = 0; v < nv; v++) {
@@ -762,8 +786,9 @@ static void tensor_restore(float *out, size_t nv, int nt, const float *sigma, co
 		for (int j = 0; j < nt; j++) {
 			float *o = out + v + (size_t)j * nv;
 			if (!vt) *o = (float)(s * *o);
+			else if (!live[v]) *o = 0.0f;
 			else if (covered) *o = (float)(s * dn_vst_inverse(vt, *o, 1));
-			else if (live[v]) *o = (float)(s * dn_vst_inverse(vt, *o, 0));
+			else *o = (float)(s * dn_vst_inverse(vt, *o, 0));
 		}
 	}
 }
@@ -868,12 +893,18 @@ static int run_tensor(const tensor_cli *t) {
 			dn_err("echo '%s' is not on the grid of '%s' (%g mm apart)\n", fin[e], fin[0], off);
 			goto done;
 		}
-		const double dt0 = img[0].nim->dt, dte = img[e].nim->dt;
-		if (img[e].nim->time_units != img[0].nim->time_units ||
+		double dt0 = img[0].nim->dt, dte = img[e].nim->dt;
+		const double u0 = tr_seconds(img[0].nim->time_units), ue = tr_seconds(img[e].nim->time_units);
+		const int convert = u0 > 0.0 && ue > 0.0;
+		if (convert) {
+			dt0 *= u0;
+			dte *= ue;
+		}
+
+		if ((!convert && img[e].nim->time_units != img[0].nim->time_units) ||
 		    !(fabs(dte - dt0) <= 1e-4 * fmax(fabs(dt0), fabs(dte)))) {
-			dn_err("echo '%s' has a different repetition time from '%s' (%g against %g, in\n",
-			       fin[e], fin[0], dte, dt0);
-			dn_err("  its own time units)\n");
+			dn_err("echo '%s' has a different repetition time from '%s' (%g against %g%s)\n",
+			       fin[e], fin[0], dte, dt0, convert ? " s" : ", each in its own time units");
 			goto done;
 		}
 	}
